@@ -72,7 +72,11 @@ struct DecodedHalfRow {
 template <ExpertFormat k_fmt>
 __device__ __forceinline__ DecodedHalfRow<k_fmt> decode_sb_lane(const uint32_t* sw, int sb, int l8) {
     DecodedHalfRow<k_fmt> dec{};
-    if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+    if constexpr (is_iq_int8_format(k_fmt)) {
+        const auto* blk = reinterpret_cast<const uint8_t*>(sw) +
+                          static_cast<std::size_t>(sb) * expert_row_bytes(k_fmt, 256);
+        iq_decode_sub32_i8<k_fmt>(blk, l8, dec.w, dec.d, dec.mn);
+    } else if constexpr (k_fmt == ExpertFormat::iq4_xs) {
         const uint32_t* blk = sw + sb * 34;
         const uint32_t hx = blk[0];
         const uint32_t hy = blk[1];
@@ -173,7 +177,7 @@ __device__ __forceinline__ DecodedHalfRow<k_fmt> decode_sb_lane(const uint32_t* 
 template <ExpertFormat k_fmt>
 __device__ __forceinline__ float dot_half_lane(const DecodedHalfRow<k_fmt>& dec, int4 xlo,
                                                int4 xhi, float xd, int16_t xsum) {
-    if constexpr (k_fmt == ExpertFormat::q6_k) {
+    if constexpr (k_fmt == ExpertFormat::q6_k || is_iq_int8_format(k_fmt)) {
         (void)xsum;
         int dp0 = __dp4a(dec.w[0], xlo.x, 0);
         dp0 = __dp4a(dec.w[1], xlo.y, dp0);
@@ -467,7 +471,8 @@ void up_impl(const uint16_t* x_bf16, int m, const int32_t* idx, const Expert& ex
                 x_bf16, m, idx, expert, out_bf16, policy, split, evict_first, enable_pdl, stream,
                 delta_gu);
         } else if constexpr (kH == 2048 && kI == 512 && kExperts == 256 &&
-                             is_kquant_fast_format(std::decay_t<decltype(fmt_tag)>::value)) {
+                             (is_kquant_fast_format(std::decay_t<decltype(fmt_tag)>::value) ||
+                              is_iq_int8_format(std::decay_t<decltype(fmt_tag)>::value))) {
             const auto* w = static_cast<const uint8_t*>(expert.w13);
             dispatch_bool(split, [&](auto split_c) {
                 if (delta_gu != nullptr) {

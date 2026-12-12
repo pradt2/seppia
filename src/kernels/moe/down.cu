@@ -790,23 +790,26 @@ void launch_down_q4_fast(const uint16_t* act_bf16, int m, const int32_t* idx, co
         const std::size_t ds_bytes = total_blks * sizeof(float2);
         const bool use_s8_sb = (ws.scratch != nullptr && ws.scratch_bytes >= qs_bytes + ds_bytes) &&
                                (kF != ExpertFormat::q4_k || policy.cc < 89);
-        if (use_s8_sb) {
-            auto* q8_qs = static_cast<uint32_t*>(ws.scratch);
-            auto* q8_ds =
-                reinterpret_cast<float2*>(static_cast<uint8_t*>(ws.scratch) + qs_bytes);
-            const unsigned qgrid = static_cast<unsigned>((total_blks + 31) / 32);
-            CUDA_CHECK(pdl_launch(quantize_q8_mma_u4_kernel<kI>, dim3(qgrid), dim3(128), 0, stream,
-                                  enable_pdl, act_bf16, nslots, q8_qs, q8_ds));
-            dispatch_bool(use_tree, [&](auto tree_c) {
-                constexpr auto k_fn =
-                    moe_down_kquant_s8_sb_db_kernel<kH, kI, kExperts, kF,
-                                                    std::decay_t<decltype(tree_c)>::value, kE>;
-                set_smem_carveout_once(k_fn, 100);
-                CUDA_CHECK(pdl_launch(k_fn, dim3(kH / 16), dim3(128), 0, stream, enable_pdl, q8_qs,
-                                      q8_ds, idx, wts, w, m, conv_w, conv_state, out_f32,
-                                      conv_hist_f32, active_tree_mask));
-            });
-            return;
+        if constexpr (kF == ExpertFormat::q4_k || kF == ExpertFormat::q5_k ||
+                      kF == ExpertFormat::q6_k || kF == ExpertFormat::iq4_xs) {
+            if (use_s8_sb) {
+                auto* q8_qs = static_cast<uint32_t*>(ws.scratch);
+                auto* q8_ds =
+                    reinterpret_cast<float2*>(static_cast<uint8_t*>(ws.scratch) + qs_bytes);
+                const unsigned qgrid = static_cast<unsigned>((total_blks + 31) / 32);
+                CUDA_CHECK(pdl_launch(quantize_q8_mma_u4_kernel<kI>, dim3(qgrid), dim3(128), 0,
+                                      stream, enable_pdl, act_bf16, nslots, q8_qs, q8_ds));
+                dispatch_bool(use_tree, [&](auto tree_c) {
+                    constexpr auto k_fn =
+                        moe_down_kquant_s8_sb_db_kernel<kH, kI, kExperts, kF,
+                                                        std::decay_t<decltype(tree_c)>::value, kE>;
+                    set_smem_carveout_once(k_fn, 100);
+                    CUDA_CHECK(pdl_launch(k_fn, dim3(kH / 16), dim3(128), 0, stream, enable_pdl,
+                                          q8_qs, q8_ds, idx, wts, w, m, conv_w, conv_state,
+                                          out_f32, conv_hist_f32, active_tree_mask));
+                });
+                return;
+            }
         }
         if constexpr (kF == ExpertFormat::q4_k) {
             dispatch_bool(use_tree, [&](auto tree_c) {
@@ -903,7 +906,8 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
         use_split = policy.split_down_nvfp4;
     } else if (fmt == ExpertFormat::mxfp8) {
         use_split = policy.split_down_mxfp8;
-    } else if (kH == 2048 && kI == 512 && kExperts == 256 && is_kquant_fast_format(fmt)) {
+    } else if (kH == 2048 && kI == 512 && kExperts == 256 &&
+               (is_kquant_fast_format(fmt) || is_iq_int8_format(fmt))) {
         use_split = false;
     } else {
         use_split = policy.split_down_nvfp4 && ws.scratch != nullptr &&
@@ -943,7 +947,8 @@ void down_impl(const uint16_t* act_bf16, int m, const int32_t* idx, const float*
                     active_tree_mask, ws, policy, evict_first, enable_pdl, stream);
             });
         } else if constexpr (kH == 2048 && kI == 512 && kExperts == 256 &&
-                             is_kquant_fast_format(std::decay_t<decltype(fmt_tag)>::value)) {
+                             (is_kquant_fast_format(std::decay_t<decltype(fmt_tag)>::value) ||
+                              is_iq_int8_format(std::decay_t<decltype(fmt_tag)>::value))) {
             dispatch_evict(evict_first, [&](auto evict_c) {
                 launch_down_q4_fast<kH, kI, kExperts, std::decay_t<decltype(fmt_tag)>::value,
                                     std::decay_t<decltype(evict_c)>::value>(

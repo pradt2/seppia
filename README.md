@@ -29,6 +29,8 @@ Bare-metal C++20 and CUDA LLM inference for Qwen4-35B-A3B and Inkling-2-Mini wit
 
 ## About
 
+For the on-demand, multi-model server mode, see [Multi-mode model serving](docs/MULTI_MODE.md).
+
 **You should not need a $30,000 datacenter GPU or a Python stack to run frontier MoEs at hardware speed.**
 
 `seppia` is a single-binary C++20 and CUDA inference engine for [Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B) (GGUF, Safetensors, and native [EXL3](https://github.com/turboderp-org/exllamav3)) and [Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini). It holds 1,048,576 native context tokens on one 24 GiB GPU with [SealKV](https://arxiv.org/abs/2612.02036) trellis-coded KV compression and streams Qwen4's 20.5B n-gram table from host RAM at `0.00 GiB` VRAM. Built-in Native MTP, [DFlash2](https://github.com/z-lab/dflash), and [DSpark](https://arxiv.org/abs/2607.05147) drafters accelerate decoding behind native OpenAI (`/v1/chat/completions`, `/v1/responses`), Anthropic (`/v1/messages`), and built-in chat UI endpoints.

@@ -159,6 +159,7 @@ struct ServeFlags {
     std::string structured_outputs_opt = "on";
     std::string api_key;
     std::string api_key_file;
+    std::string multi_config;
     std::string cors_origin = "*";
     int port = 8003;
     int max_queue = 4;
@@ -176,6 +177,7 @@ struct ServeFlags {
     int repeat_last_n = 0;
     bool no_banner = false;
     bool hud = false;
+    bool multi_mode = false;
 };
 
 struct BenchFlags {

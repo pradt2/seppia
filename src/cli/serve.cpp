@@ -2,6 +2,7 @@
 #include "cli/banner.h"
 #include "cli/commands.h"
 #include "cli/hud.h"
+#include "cli/multi_mode.h"
 #include "cli/sampling_defaults.h"
 #include "cli/sfumato_ui.h"
 #include "core/log.h"
@@ -76,6 +77,69 @@ bool is_loopback_host(std::string_view host) {
     });
 }
 
+int serve_multi_mode(const ServeFlags& flags, std::string api_key, bool structured_outputs) {
+    std::filesystem::path config = flags.multi_config.empty()
+                                       ? os::home_dir() / ".seppia" / "seppia.json"
+                                       : std::filesystem::path(flags.multi_config);
+    MultiMode models(config, image::k_max_tokens, flags.max_queue, structured_outputs);
+    serve::ServerOptions options;
+    options.max_queue = flags.max_queue;
+    options.structured_outputs = structured_outputs;
+    options.api_key = std::move(api_key);
+    const std::string cors_trimmed(parse::trim_ascii(flags.cors_origin));
+    options.cors_origin = parse::ascii_lower(cors_trimmed) == "off" ? std::string{} : cors_trimmed;
+    const bool key_required = !options.api_key.empty();
+    serve::Server server(models.source(), std::move(options));
+    if (!server.bind(flags.host, flags.port)) {
+        log::error("cannot bind " + flags.host + ":" + std::to_string(flags.port));
+        return 1;
+    }
+#ifdef _WIN32
+    g_stop_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (g_stop_event == nullptr) throw std::runtime_error("CreateEventW() failed");
+#else
+    if (::pipe(g_stop_pipe) != 0) throw std::runtime_error("pipe() failed");
+#endif
+    std::signal(SIGINT, on_signal);
+    std::signal(SIGTERM, on_signal);
+    const std::string url = "http://" + flags.host + ":" + std::to_string(server.port());
+    log::info("multi-mode ready: " + std::to_string(models.model_count()) +
+              " models advertised; no model loaded; API " + url);
+    if (!key_required && !is_loopback_host(flags.host)) {
+        log::warn("listening on " + flags.host +
+                  " with no --api-key: anyone able to reach this port can submit prompts "
+                  "and spend this GPU");
+    } else if (key_required) {
+        log::info("API key required on /v1/* routes");
+    }
+    bool listened = true;
+    std::thread listener([&] {
+        listened = server.listen();
+        on_signal(0);
+    });
+#ifdef _WIN32
+    (void)WaitForSingleObject(g_stop_event, INFINITE);
+    server.stop();
+    listener.join();
+    CloseHandle(g_stop_event);
+    g_stop_event = nullptr;
+#else
+    char ch = 0;
+    while (::read(g_stop_pipe[0], &ch, 1) < 0 && errno == EINTR) {
+    }
+    server.stop();
+    listener.join();
+    ::close(g_stop_pipe[0]);
+    ::close(g_stop_pipe[1]);
+    g_stop_pipe[0] = g_stop_pipe[1] = -1;
+#endif
+    if (!listened) {
+        log::error("listen failed on " + flags.host + ":" + std::to_string(server.port()));
+        return 1;
+    }
+    return 0;
+}
+
 }  // namespace
 
 int serve(int argc, char** argv) {
@@ -127,6 +191,15 @@ int serve(int argc, char** argv) {
     if (api_key.find_first_of("\r\n") != std::string::npos) {
         std::cerr << "seppia serve: error: the API key must not contain a newline\n";
         return 2;
+    }
+
+    if (f.multi_mode) {
+        try {
+            return serve_multi_mode(f, std::move(api_key), so_lower == "on");
+        } catch (const std::exception& e) {
+            log::error(e.what());
+            return 1;
+        }
     }
 
     try {

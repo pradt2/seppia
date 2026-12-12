@@ -12,6 +12,7 @@
 #include <sys/socket.h>
 #endif
 
+#include <algorithm>
 #include <exception>
 #include <locale>
 #include <mutex>
@@ -73,9 +74,17 @@ std::string route_path(const httplib::Request& req) {
 
 struct Server::Impl {
     Impl(Engine& engine, const text::ChatFormat& fmt, ServerOptions options)
+        : Impl(ModelSource{}, options) {
+        chat = std::make_unique<ChatService>(engine, fmt, std::move(options));
+    }
+
+    Impl(ModelSource source_in, ServerOptions options)
         : api_key(std::move(options.api_key)),
           cors_origin(std::move(options.cors_origin)),
-          chat(engine, fmt, std::move(options)) {
+          source(std::move(source_in)) {
+        if (source.select && (!source.model_list || !source.active)) {
+            throw std::invalid_argument("multi-mode requires model list, select, and active callbacks");
+        }
         if (cors_origin.find_first_of(std::string_view("\r\n\0", 3)) != std::string::npos) {
             throw std::invalid_argument("cors_origin must not contain CR, LF, or NUL");
         }
@@ -156,13 +165,33 @@ struct Server::Impl {
             res.set_header("Cache-Control", "no-cache");
             res.set_content(k_web_ui_html.data(), k_web_ui_html.size(), "text/html; charset=utf-8");
         } else if (path == "/health") {
-            send_json(res, 200, chat.health_json());
+            std::lock_guard lock(model_mu);
+            ChatService* current = active_chat();
+            send_json(res, 200, current ? current->health_json()
+                                        : Json{{"status", "ok"}, {"model", nullptr}});
         } else if (path == "/v1/models") {
-            send_json(res, 200, Json{{"object", "list"}, {"data", Json::array({chat.model_card()})}});
-        } else if (path == "/v1/models/" + chat.model_id()) {
-            send_json(res, 200, chat.model_card());
+            send_json(res, 200, source.model_list ? source.model_list()
+                                                  : Json{{"object", "list"}, {"data", Json::array({chat->model_card()})}});
+        } else if (path.starts_with("/v1/models/")) {
+            const std::string id = path.substr(std::string("/v1/models/").size());
+            if (source.model_list) {
+                const Json list = source.model_list();
+                const auto& data = list.at("data");
+                const auto found = std::find_if(data.begin(), data.end(), [&id](const Json& card) {
+                    return card.value("id", std::string{}) == id;
+                });
+                if (found != data.end()) send_json(res, 200, *found);
+                else send_json(res, 404, error_body(404, "model not found: " + id));
+            } else if (id == chat->model_id()) {
+                send_json(res, 200, chat->model_card());
+            } else {
+                send_json(res, 404, error_body(404, "model not found: " + id));
+            }
         } else if (path == "/v1/stats") {
-            send_json(res, 200, chat.live_stats_json());
+            std::lock_guard lock(model_mu);
+            ChatService* current = active_chat();
+            send_json(res, 200, current ? current->live_stats_json()
+                                        : Json{{"model", nullptr}, {"status", "idle"}});
         } else if (path == "/v1/logs") {
             Json arr = Json::array();
             for (const log::Entry& e : log::recent(200)) {
@@ -182,37 +211,91 @@ struct Server::Impl {
     void handle_post(const httplib::Request& req, httplib::Response& res) {
         const std::string path = route_path(req);
         if (!authorize(req, res, path)) return;
-        if (path == "/v1/chat/completions") {
-            chat.handle_completions(req, res);
-        } else if (path == "/v1/messages") {
-            chat.handle_messages(req, res);
-        } else if (path == "/v1/messages/count_tokens") {
-            chat.handle_count_tokens(req, res);
-        } else if (path == "/v1/responses") {
-            chat.handle_responses(req, res);
-        } else {
+        const bool known_path = path == "/v1/chat/completions" || path == "/v1/messages" ||
+                                path == "/v1/messages/count_tokens" || path == "/v1/responses";
+        if (!known_path) {
             send_json(res, 404, error_body(404, "no route for POST " + path));
+            return;
+        }
+        std::unique_lock lock(model_mu, std::defer_lock);
+        ChatService* target = chat.get();
+        if (source.select) {
+            lock.lock();
+            const ApiProtocol protocol = path == "/v1/messages" || path == "/v1/messages/count_tokens"
+                                             ? ApiProtocol::anthropic_messages
+                                         : path == "/v1/responses" ? ApiProtocol::openai_responses
+                                                                    : ApiProtocol::chat_completions;
+            Json body;
+            try {
+                body = Json::parse(req.body);
+            } catch (const std::exception&) {
+                send_json(res, 400, protocol_error_body(protocol, 400, "request body must be valid JSON"));
+                return;
+            }
+            if (!body.is_object() || !body.contains("model") || !body["model"].is_string() ||
+                body["model"].get_ref<const std::string&>().empty()) {
+                send_json(res, 400, protocol_error_body(protocol, 400,
+                                                        "multi-mode requests require a non-empty model id",
+                                                        "model"));
+                return;
+            }
+            try {
+                target = source.select(body["model"].get_ref<const std::string&>());
+            } catch (const std::exception& e) {
+                log::error(std::string("model load failed: ") + e.what());
+                send_json(res, 503, protocol_error_body(protocol, 503,
+                                                        std::string("model failed to load: ") + e.what(),
+                                                        "model"));
+                return;
+            }
+            if (target == nullptr) {
+                send_json(res, 404, protocol_error_body(protocol, 404, "unknown model id", "model"));
+                return;
+            }
+        }
+        if (path == "/v1/chat/completions") {
+            target->handle_completions(req, res);
+        } else if (path == "/v1/messages") {
+            target->handle_messages(req, res);
+        } else if (path == "/v1/messages/count_tokens") {
+            target->handle_count_tokens(req, res);
+        } else {
+            target->handle_responses(req, res);
         }
     }
 
     void stop() {
         std::lock_guard lock(stop_mu);
-        chat.close();
+        {
+            std::lock_guard model_lock(model_mu);
+            ChatService* current = active_chat();
+            if (current != nullptr) current->close();
+        }
         http.stop();
         if (thread.joinable()) thread.join();
     }
 
+    ChatService* active_chat() const {
+        if (source.active) return source.active();
+        return chat.get();
+    }
+
     const std::string api_key;
     const std::string cors_origin;
-    ChatService chat;
+    ModelSource source;
+    std::unique_ptr<ChatService> chat;
     httplib::Server http;
     int port = 0;
     std::mutex stop_mu;
+    std::mutex model_mu;
     std::thread thread;
 };
 
 Server::Server(Engine& engine, const text::ChatFormat& fmt, ServerOptions options)
     : impl_(std::make_unique<Impl>(engine, fmt, std::move(options))) {}
+
+Server::Server(ModelSource source, ServerOptions options)
+    : impl_(std::make_unique<Impl>(std::move(source), std::move(options))) {}
 
 Server::~Server() = default;
 
@@ -236,8 +319,16 @@ void Server::start() {
 
 void Server::stop() { impl_->stop(); }
 
-const std::string& Server::model_id() const noexcept { return impl_->chat.model_id(); }
+std::string Server::model_id() const {
+    std::lock_guard lock(impl_->model_mu);
+    ChatService* current = impl_->active_chat();
+    return current == nullptr ? std::string{} : current->model_id();
+}
 
-int Server::max_model_len() const noexcept { return impl_->chat.max_model_len(); }
+int Server::max_model_len() const noexcept {
+    std::lock_guard lock(impl_->model_mu);
+    ChatService* current = impl_->active_chat();
+    return current == nullptr ? 0 : current->max_model_len();
+}
 
 }  // namespace seppia::serve

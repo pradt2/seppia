@@ -718,6 +718,9 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
     ap.option("--api-key", "KEY", "require this key on every /v1/* route (default: no auth)", &f.api_key);
     ap.option("--api-key-file", "PATH", "read the key from a file, keeping it out of the process list",
               &f.api_key_file);
+    ap.flag("--multi-mode", "load and swap configured models on demand", &f.multi_mode);
+    ap.option("--multi-config", "PATH", "multi-mode JSON config (default: ~/.seppia/seppia.json)",
+              &f.multi_config);
     ap.advanced_option("--max-queue", "N", "waiting requests allowed behind active job (default: 4)",
                        &f.max_queue);
     ap.advanced_option("--max-model-len", "N", "override API context limit", &f.max_model_len);
@@ -750,6 +753,12 @@ void add_flags(ArgParser& ap, ServeFlags& f) {
 }
 
 void check_flags(const ArgParser& ap, const ServeFlags& f, int max_single_image_tokens) {
+    if (f.multi_mode && !f.engine.model.empty()) {
+        throw std::invalid_argument("--multi-mode does not take a positional MODEL");
+    }
+    if (!f.multi_mode && ap.given("--multi-config")) {
+        throw std::invalid_argument("--multi-config requires --multi-mode");
+    }
     if (f.image_max_tokens < 1 || f.image_max_tokens > max_single_image_tokens || f.max_images < 0 ||
         f.max_image_tokens < 0) {
         throw std::invalid_argument("invalid image limits");

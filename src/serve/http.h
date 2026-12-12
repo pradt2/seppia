@@ -2,14 +2,23 @@
 
 #include "serve/chat.h"
 
+#include <functional>
 #include <memory>
+#include <string_view>
 #include <string>
 
 namespace seppia::serve {
 
+struct ModelSource {
+    std::function<Json()> model_list;
+    std::function<ChatService*(std::string_view)> select;
+    std::function<ChatService*()> active;
+};
+
 class Server {
   public:
     Server(Engine& engine, const text::ChatFormat& fmt, ServerOptions options = {});
+    Server(ModelSource source, ServerOptions options = {});
     ~Server();
 
     Server(const Server&) = delete;
@@ -21,7 +30,7 @@ class Server {
     void start();
     void stop();
 
-    const std::string& model_id() const noexcept;
+    std::string model_id() const;
     int max_model_len() const noexcept;
 
   private:

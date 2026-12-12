@@ -21,6 +21,13 @@ enum class ExpertFormat : uint8_t {
     iq4_xs,
     mxfp4,
     exl3,
+    iq1_s,
+    iq1_m,
+    iq2_xxs,
+    iq2_xs,
+    iq2_s,
+    iq3_xxs,
+    iq3_s,
 };
 
 enum class Exl3Codebook : uint8_t {

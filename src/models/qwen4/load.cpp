@@ -2115,11 +2115,7 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
 
 std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfig& model,
                                       Stream stream) {
-    std::vector<std::filesystem::path> extra;
-    if (cfg.ple_path.has_value() && !cfg.ple_path->empty()) {
-        extra.push_back(*cfg.ple_path);
-    }
-    checkpoint::Bundle bundle(cfg.model_path, extra);
+    checkpoint::Bundle bundle(cfg.model_path);
     cuda::Uploader uploader;
 
     auto w = std::make_unique<Weights>();
@@ -2570,7 +2566,22 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
 
     if (model.ple_layer_idx >= 0) {
         const PleParams ple_params = PleParams::from_bundle(model, bundle);
-        w->has_ple_table = w->ple_table.load_from_bundle(ple_params, bundle, false);
+        if (cfg.ple_path && !cfg.ple_path->empty()) {
+            const checkpoint::Bundle external(*cfg.ple_path);
+            const auto& table = external.require("per_layer_token_embd.weight");
+            SEPPIA_CHECK(table.shape.size() == 2 &&
+                             table.shape[0] == ple_params.head_dim,
+                         "qwen4: external PLE shape mismatch");
+            for (int h = 0; h < ple_params.n_heads; ++h) {
+                const auto i = static_cast<std::size_t>(h);
+                const int64_t end = static_cast<int64_t>(ple_params.head_offsets[i]) +
+                                     ple_params.head_vocab_sizes[i];
+                SEPPIA_CHECK(table.shape[1] >= end, "qwen4: external PLE table too short");
+            }
+            w->has_ple_table = w->ple_table.load_from_bundle(ple_params, external, false);
+        } else {
+            w->has_ple_table = w->ple_table.load_from_bundle(ple_params, bundle, false);
+        }
         if (!w->has_ple_table) {
             log::warn("qwen4: PLE n-gram table not found in checkpoint; "
                       "running with PLE disabled (pass --ple-path to load external table)");

@@ -50,6 +50,7 @@ constexpr std::optional<weights::ExpertFormat> storage_to_expert(weights::Storag
         case weights::Storage::iq2_xs: return weights::ExpertFormat::iq2_xs;
         case weights::Storage::iq2_s: return weights::ExpertFormat::iq2_s;
         case weights::Storage::iq3_xxs: return weights::ExpertFormat::iq3_xxs;
+        case weights::Storage::q2_0: return weights::ExpertFormat::q2_0;
         case weights::Storage::iq3_s: return weights::ExpertFormat::iq3_s;
         default: return std::nullopt;
     }

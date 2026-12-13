@@ -1187,6 +1187,15 @@ struct WgemmQ8Args {
     int k = 0;
 };
 
+__host__ __device__ constexpr bool uses_iq_panel(ExpertFormat fmt) noexcept {
+    return is_iq_int8_format(fmt) || fmt == ExpertFormat::q2_0 || fmt == ExpertFormat::iq4_nl;
+}
+
+__host__ __device__ constexpr bool iq_dual_scale(ExpertFormat fmt) noexcept {
+    return fmt == ExpertFormat::iq1_m || fmt == ExpertFormat::iq2_xs ||
+           fmt == ExpertFormat::iq2_s;
+}
+
 template <int k_tm, ExpertFormat k_fmt>
 struct WgemmQ8Cfg {
     static constexpr int k_bk = 128;
@@ -1196,6 +1205,7 @@ struct WgemmQ8Cfg {
     static constexpr int k_as = (k_compact && k_tm == 128) ? 3 : 2;
     static constexpr int k_ws = (k_compact && k_tm == 128) ? 3 : 2;
     static constexpr int k_wstride_bytes =
+        uses_iq_panel(k_fmt) ? (iq_dual_scale(k_fmt) ? 160 : 144) :
         k_compact ? 80 : (k_fmt == ExpertFormat::q5_k ? 112 : 120);
     static constexpr int k_a_bytes = k_tm * k_bk;
     static constexpr int k_ads_bytes = k_tm * 4 * static_cast<int>(sizeof(float2));
@@ -1205,7 +1215,7 @@ struct WgemmQ8Cfg {
     static constexpr int k_smem_bytes = k_off_w + k_ws * k_w_bytes;
     static_assert(k_smem_bytes <= 101376);
     static_assert(k_tm > 64 || !k_compact || k_smem_bytes <= 49152);
-    static_assert(k_tm > 32 || k_smem_bytes <= 49152);
+    static_assert(k_tm > 32 || k_smem_bytes <= 49152 || uses_iq_panel(k_fmt));
 };
 
 template <ExpertFormat k_fmt>
@@ -1216,6 +1226,10 @@ constexpr int smem_for_tile(int tile_m) noexcept {
 }
 
 constexpr int q8_smem_bytes(int tile_m, ExpertFormat fmt) noexcept {
+    if (uses_iq_panel(fmt)) {
+        return iq_dual_scale(fmt) ? smem_for_tile<ExpertFormat::iq2_s>(tile_m)
+                                  : smem_for_tile<ExpertFormat::iq3_s>(tile_m);
+    }
     if (fmt == ExpertFormat::q5_k) return smem_for_tile<ExpertFormat::q5_k>(tile_m);
     if (fmt == ExpertFormat::q6_k) return smem_for_tile<ExpertFormat::q6_k>(tile_m);
     return smem_for_tile<ExpertFormat::q4_k>(tile_m);
@@ -1290,7 +1304,46 @@ __device__ __forceinline__ void load_w_half_q8(unsigned char* w_smem, uint32_t s
     unsigned char* ws = w_smem + slot;
     const int sb = ks >> 1;
     const int half = ks & 1;
-    if constexpr (k_fmt == ExpertFormat::iq4_xs) {
+    if constexpr (uses_iq_panel(k_fmt)) {
+        constexpr int k_block_bytes = static_cast<int>(expert_row_bytes(k_fmt, 256));
+        const int r = (tid >> 5) * 8 + (tid & 7);
+        const int chunk = (tid >> 3) & 3;
+        const int offset = r * row_bytes + sb * k_block_bytes;
+        auto* words = reinterpret_cast<int4*>(ws);
+        auto* scales = reinterpret_cast<float*>(words + 8 * k_tn);
+#pragma unroll
+        for (int i = 0; i < 2; ++i) {
+            const int idx = chunk * k_tn + i * 64 + r;
+            const uint8_t* blk = (i == 0 ? wbase0 : wbase1) + offset;
+            int32_t w[8];
+            float lo, hi;
+            const int ib = 4 * half + chunk;
+            if constexpr (k_fmt == ExpertFormat::iq4_nl) {
+                const uint8_t* q = blk + 18 * ib;
+                lo = quant_f16_to_f32(load_u16_unaligned(q));
+#pragma unroll
+                for (int j = 0; j < 4; ++j) {
+                    const uint32_t packed = iq_ld_u32_b2(q + 2 + 4 * j);
+                    w[j] = static_cast<int32_t>(iq4_lo_to_s8x4(packed));
+                    w[j + 4] = static_cast<int32_t>(iq4_hi_to_s8x4(packed));
+                }
+            } else if constexpr (k_fmt == ExpertFormat::q2_0) {
+                const uint8_t* q = blk + 18 * (ib >> 1);
+                lo = quant_f16_to_f32(load_u16_unaligned(q));
+#pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    const uint32_t v = q[2 + (ib & 1) * 8 + j];
+                    w[j] = __vsub4(((v | (v << 6) | (v << 12) | (v << 18)) & 0x03030303u), 0x01010101u);
+                }
+            } else {
+                iq_decode_sub32_i8<k_fmt>(blk, ib, w, lo, hi);
+            }
+            words[idx] = make_int4(w[0], w[1], w[2], w[3]);
+            words[idx + 4 * k_tn] = make_int4(w[4], w[5], w[6], w[7]);
+            scales[idx] = lo;
+            if constexpr (iq_dual_scale(k_fmt)) scales[idx + 4 * k_tn] = hi;
+        }
+    } else if constexpr (k_fmt == ExpertFormat::iq4_xs) {
         const int sb_off = sb * 136;
         const int qs_off = sb_off + 8 + half * 64;
         const int r0 = tid >> 3;
@@ -1466,6 +1519,21 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
         for (int nt = 0; nt < 2; ++nt) {
             const int base_n = (k_mode == WgemmMode::up && k_split) ? (nt * 64 + warp * 8)
                                                                     : (warp * 16 + nt * 8);
+            if constexpr (uses_iq_panel(k_fmt)) {
+                const auto* words = reinterpret_cast<const uint32_t*>(ws);
+                const auto* scales = reinterpret_cast<const float*>(words + 32 * k_tn);
+                const int base = kk * k_tn + base_n;
+                const int wi = (base + g) * 4 + c;
+                b0[nt] = words[wi];
+                b1[nt] = words[wi + 16 * k_tn];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int si = base + c * 2 + j;
+                    dw[nt][j] = scales[si];
+                    if constexpr (iq_dual_scale(k_fmt)) mw[nt][j] = scales[si + 4 * k_tn];
+                }
+                continue;
+            }
             const unsigned char* rb = ws + (base_n + g) * C::k_wstride_bytes;
             if constexpr (k_fmt == ExpertFormat::iq4_xs) {
                 const uint32_t q32 = *reinterpret_cast<const uint32_t*>(rb + 16 + kk * 16 + c * 4);
@@ -1530,7 +1598,7 @@ __device__ __forceinline__ void run_q8_stage(const unsigned char* ws, uint32_t a
 #pragma unroll
             for (int nt = 0; nt < 2; ++nt) {
                 int32_t t[4];
-                if constexpr (k_fmt == ExpertFormat::q6_k) {
+                if constexpr (k_fmt == ExpertFormat::q6_k || iq_dual_scale(k_fmt)) {
                     mma_m16n8k32_s8_bias(t, ac, b0[nt], 0u);
                     acc[mt][nt][0] = fmaf(__uint_as_float(static_cast<uint32_t>(t[0])) - 12582912.0f,
                                           dw[nt][0] * ar0.x, acc[mt][nt][0]);
@@ -2126,6 +2194,15 @@ void run_wgemm_q8(const void* codes, ExpertFormat fmt, GateUpLayout layout,
     const WgemmQ8Args g{static_cast<const uint8_t*>(codes), a_i8,
                         reinterpret_cast<const float2*>(a_ds), work, out_bf16, s.hidden, s.inter, k};
 
+    if (uses_iq_panel(fmt)) {
+        dispatch_expert_format(fmt, [&](auto fmt_tag) {
+            constexpr ExpertFormat k_f = std::decay_t<decltype(fmt_tag)>::value;
+            if constexpr (uses_iq_panel(k_f)) {
+                launch_wgemm_q8_tile<k_f, k_mode, k_is_up, false>(tile_m, grid, stream, g);
+            }
+        });
+        return;
+    }
     switch (fmt) {
         case ExpertFormat::iq4_xs:
             launch_wgemm_q8_fmt<ExpertFormat::iq4_xs, k_mode>(split, softcap, tile_m, grid,
@@ -2259,13 +2336,18 @@ void wgemm_down_int8(const Expert& expert, const int8_t* act_i8, const float* ac
     });
 }
 
-bool wgemm_q8_supported(ExpertFormat format, GateUpLayout, bool is_up,
+bool wgemm_q8_supported(ExpertFormat format, GateUpLayout layout, bool is_up,
                         const LaunchPolicy& policy, const Shape& shape) noexcept {
     if (policy.cc < 80) return false;
-    if (!is_kquant_fast_format(format)) return false;
+    if (uses_iq_panel(format)) {
+        if (is_up && (layout != GateUpLayout::split || shape.softcap_act)) return false;
+    } else if (!is_kquant_fast_format(format)) {
+        return false;
+    }
     const int k = is_up ? shape.hidden : shape.inter;
     const int n = is_up ? (2 * shape.inter) : shape.hidden;
-    if (k <= 0 || n <= 0 || (k % 256) != 0 || (n % k_tn) != 0) return false;
+    const int multiple = (format == ExpertFormat::q2_0 || format == ExpertFormat::iq4_nl) ? 128 : 256;
+    if (k <= 0 || n <= 0 || (k % multiple) != 0 || (n % k_tn) != 0) return false;
     if (format == ExpertFormat::q6_k && (k % 512) != 0) return false;
     return fast_smem_fits(policy, q8_smem_bytes(128, format));
 }

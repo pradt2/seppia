@@ -635,14 +635,38 @@ moe_up_runtime_kernel(const uint16_t* __restrict__ x, const int32_t* __restrict_
 
     float acc_g = 0.0f;
     float acc_u = 0.0f;
-    for (int chunk = lane; chunk < n_chunks; chunk += 32) {
-        uint32_t xv[16];
-        uint32_t wv[16];
-        load_x_chunk<true>(x_row + chunk * 32, xv);
-        decode_row_chunk32<k_fmt>(w + row_g * rb, ws, wfactor, e, row_g, hidden, chunk, wv);
-        acc_g += dot_bf16x2_16(wv, xv);
-        decode_row_chunk32<k_fmt>(w + row_u * rb, ws, wfactor, e, row_u, hidden, chunk, wv);
-        acc_u += dot_bf16x2_16(wv, xv);
+    bool use_q8 = false;
+    if constexpr (is_iq_int8_format(k_fmt) && k_split && !k_softcap) {
+        constexpr int k_hidden = 2560;
+        constexpr int k_blocks = k_hidden / 32;
+        use_q8 = hidden == k_hidden && inter == 640 && top_k == 10 && delta_gu == nullptr;
+        if (use_q8) {
+            __shared__ int32_t qs[1][k_blocks][8];
+            __shared__ float d[1][k_blocks];
+            __shared__ Q8SumBuf<false, 1, k_blocks> sum;
+            quantize_q8_1_coop<256, 1, k_hidden, false>(x_row, 1, qs, d, sum);
+            __syncthreads();
+            constexpr auto k_bytes = expert_row_bytes(k_fmt, 256);
+#pragma unroll
+            for (int chunk = lane; chunk < k_blocks; chunk += 32) {
+                const auto* block = w + (chunk >> 3) * k_bytes;
+                const int ib = chunk & 7;
+                const int32_t* q = qs[0][chunk];
+                acc_g += d[0][chunk] * dot_iq_sub32_q8<k_fmt>(block + row_g * rb, ib, q);
+                acc_u += d[0][chunk] * dot_iq_sub32_q8<k_fmt>(block + row_u * rb, ib, q);
+            }
+        }
+    }
+    if (!use_q8) {
+        for (int chunk = lane; chunk < n_chunks; chunk += 32) {
+            uint32_t xv[16];
+            uint32_t wv[16];
+            load_x_chunk<true>(x_row + chunk * 32, xv);
+            decode_row_chunk32<k_fmt>(w + row_g * rb, ws, wfactor, e, row_g, hidden, chunk, wv);
+            acc_g += dot_bf16x2_16(wv, xv);
+            decode_row_chunk32<k_fmt>(w + row_u * rb, ws, wfactor, e, row_u, hidden, chunk, wv);
+            acc_u += dot_bf16x2_16(wv, xv);
+        }
     }
     float gate = warp_reduce_sum(acc_g);
     float up = warp_reduce_sum(acc_u);

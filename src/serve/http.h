@@ -10,8 +10,9 @@
 namespace seppia::serve {
 
 struct ModelSource {
-    std::function<Json()> model_list;
-    std::function<ChatService*(std::string_view)> select;
+    std::function<bool(std::string_view)> authenticate;
+    std::function<Json(std::string_view)> model_list;
+    std::function<ChatService*(std::string_view, std::string_view)> select;
     std::function<ChatService*()> active;
 };
 

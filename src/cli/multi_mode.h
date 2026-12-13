@@ -20,6 +20,7 @@ class MultiMode {
 
     serve::ModelSource source();
     std::size_t model_count() const noexcept;
+    bool has_provider_keys() const noexcept;
 
   private:
     struct Impl;

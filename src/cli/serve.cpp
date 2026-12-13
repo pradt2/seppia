@@ -82,13 +82,16 @@ int serve_multi_mode(const ServeFlags& flags, std::string api_key, bool structur
                                        ? os::home_dir() / ".seppia" / "seppia.json"
                                        : std::filesystem::path(flags.multi_config);
     MultiMode models(config, image::k_max_tokens, flags.max_queue, structured_outputs);
+    if (models.has_provider_keys() && !api_key.empty()) {
+        throw std::invalid_argument("multi-mode provider configs define their own API keys; omit --api-key");
+    }
     serve::ServerOptions options;
     options.max_queue = flags.max_queue;
     options.structured_outputs = structured_outputs;
     options.api_key = std::move(api_key);
     const std::string cors_trimmed(parse::trim_ascii(flags.cors_origin));
     options.cors_origin = parse::ascii_lower(cors_trimmed) == "off" ? std::string{} : cors_trimmed;
-    const bool key_required = !options.api_key.empty();
+    const bool key_required = !options.api_key.empty() || models.has_provider_keys();
     serve::Server server(models.source(), std::move(options));
     if (!server.bind(flags.host, flags.port)) {
         log::error("cannot bind " + flags.host + ":" + std::to_string(flags.port));

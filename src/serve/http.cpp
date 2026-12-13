@@ -144,10 +144,13 @@ struct Server::Impl {
 
     bool authorize(const httplib::Request& req, httplib::Response& res,
                    std::string_view path) const {
-        if (api_key.empty() || !route_needs_key(path)) return true;
+        if (!route_needs_key(path)) return true;
         const std::string x_api_key = req.get_header_value("x-api-key");
         const std::string authorization = req.get_header_value("Authorization");
-        if (keys_match(presented_key(x_api_key, authorization), api_key)) return true;
+        const std::string_view key = presented_key(x_api_key, authorization);
+        if (source.authenticate && source.authenticate(key)) return true;
+        if (api_key.empty() && !source.authenticate) return true;
+        if (!api_key.empty() && keys_match(key, api_key)) return true;
 
         const ApiProtocol protocol = (path == "/v1/messages" || path == "/v1/messages/count_tokens")
                                          ? ApiProtocol::anthropic_messages
@@ -160,6 +163,9 @@ struct Server::Impl {
     void handle_get(const httplib::Request& req, httplib::Response& res) {
         const std::string path = route_path(req);
         if (!authorize(req, res, path)) return;
+        const std::string x_api_key = req.get_header_value("x-api-key");
+        const std::string authorization = req.get_header_value("Authorization");
+        const std::string_view key = presented_key(x_api_key, authorization);
         if (path == "/" || path == "/index.html") {
             res.status = 200;
             res.set_header("Cache-Control", "no-cache");
@@ -170,12 +176,12 @@ struct Server::Impl {
             send_json(res, 200, current ? current->health_json()
                                         : Json{{"status", "ok"}, {"model", nullptr}});
         } else if (path == "/v1/models") {
-            send_json(res, 200, source.model_list ? source.model_list()
+            send_json(res, 200, source.model_list ? source.model_list(key)
                                                   : Json{{"object", "list"}, {"data", Json::array({chat->model_card()})}});
         } else if (path.starts_with("/v1/models/")) {
             const std::string id = path.substr(std::string("/v1/models/").size());
             if (source.model_list) {
-                const Json list = source.model_list();
+                const Json list = source.model_list(key);
                 const auto& data = list.at("data");
                 const auto found = std::find_if(data.begin(), data.end(), [&id](const Json& card) {
                     return card.value("id", std::string{}) == id;
@@ -211,6 +217,9 @@ struct Server::Impl {
     void handle_post(const httplib::Request& req, httplib::Response& res) {
         const std::string path = route_path(req);
         if (!authorize(req, res, path)) return;
+        const std::string x_api_key = req.get_header_value("x-api-key");
+        const std::string authorization = req.get_header_value("Authorization");
+        const std::string_view key = presented_key(x_api_key, authorization);
         const bool known_path = path == "/v1/chat/completions" || path == "/v1/messages" ||
                                 path == "/v1/messages/count_tokens" || path == "/v1/responses";
         if (!known_path) {
@@ -240,7 +249,7 @@ struct Server::Impl {
                 return;
             }
             try {
-                target = source.select(body["model"].get_ref<const std::string&>());
+                target = source.select(body["model"].get_ref<const std::string&>(), key);
             } catch (const std::exception& e) {
                 log::error(std::string("model load failed: ") + e.what());
                 send_json(res, 503, protocol_error_body(protocol, 503,

@@ -58,6 +58,7 @@ struct RuntimeConfig {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
     std::optional<std::filesystem::path> ple_path;
+    std::optional<std::filesystem::path> moe_profile_path;
     std::vector<std::pair<std::filesystem::path, float>> loras;
     bool vision_disabled = false;
     ModelConfig model = ModelConfig::inkling2_mini();

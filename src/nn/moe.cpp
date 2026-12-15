@@ -36,7 +36,7 @@ StageBinding bind_stage(Ctx& c, const weights::Expert& cached, const kernels::mo
         auto ws = c.alloc_ws(bytes);
         ptr = ws.data;
         out.planes.planes[out.planes.plane_count++] = kernels::moe::cache::Plane{
-            pl->src, static_cast<std::byte*>(ws.data), pl->stride_bytes};
+            pl->src, static_cast<std::byte*>(ws.data), pl->stride_bytes, pl->source_index};
     };
     if (is_gate_up) {
         stage_ptr(out.experts.w13);

@@ -327,11 +327,15 @@ std::size_t storage_row_bytes(weights::Storage storage, int cols) {
 }
 
 PleIoMode select_ple_host_io_mode(std::size_t table_bytes) noexcept {
+    const std::string mode = env::str("SEPPIA_PLE_IO");
+    if (mode == "mmap") return PleIoMode::mmap;
+    if (mode == "direct") return PleIoMode::direct;
     if (table_bytes == 0) return PleIoMode::mmap;
-    const os::HostMemInfo mem = os::host_mem_info();
-    if (mem.total_bytes == 0) return PleIoMode::mmap;
-    return os::has_ram_headroom(table_bytes, ple_ram_headroom_bytes()) ? PleIoMode::mmap
-                                                                       : PleIoMode::direct;
+    // Mapping does not fault the whole table into RAM. start_prefault() separately
+    // decides whether there is room to warm it; under pressure it advises random I/O
+    // and lets the OS page cache retain only the rows that are actually reused.
+    // O_DIRECT bypasses that cache and is reserved for an explicit operator choice.
+    return PleIoMode::mmap;
 }
 
 PleHostTable::~PleHostTable() noexcept { prefaulter_.stop(); }

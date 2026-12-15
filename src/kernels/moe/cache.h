@@ -17,6 +17,7 @@ struct Plane {
     const std::byte* src = nullptr;
     std::byte* dst = nullptr;
     std::size_t stride_bytes = 0;
+    const int32_t* source_index = nullptr;
 };
 
 struct StagePlanes {
@@ -27,6 +28,7 @@ struct StagePlanes {
 struct Stats {
     unsigned long long hits = 0;
     unsigned long long misses = 0;
+    unsigned long long expert[k_max_experts]{};
 };
 
 struct Table {
@@ -35,13 +37,19 @@ struct Table {
     uint32_t* slot_stamp = nullptr;
     int32_t* job_slot = nullptr;
     int32_t* job_expert = nullptr;
+    int32_t* job_old_expert = nullptr;
+    int32_t* job_source_slot = nullptr;
+    int32_t* source_index = nullptr;
     uint32_t* ctl = nullptr;
     Stats* stats = nullptr;
     int experts = 0;
     int slots = 0;
     int live_slots = 0;
     int min_occupied_slots = 0;
+    int static_slots = 0;
+    bool collect_expert_stats = false;
     bool has_remapped = false;
+    bool migrate_source = false;
     Plane planes[k_max_planes]{};
     int plane_count = 0;
 
@@ -55,6 +63,9 @@ static_assert(std::is_trivially_copyable_v<StagePlanes>);
 std::size_t bytes(int experts, int slots) noexcept;
 Table bind(void* base, int experts, int slots);
 void seed(const Table& t, cudaStream_t stream);
+void seed_profile(const Table& t, const int32_t* ids, int static_slots, cudaStream_t stream);
+void seed_dynamic(const Table& t, const int32_t* ids, int resident_slots,
+                  int32_t* source_index, cudaStream_t stream);
 void resize(Table& t, int live_slots, cudaStream_t stream);
 void remap(const Table& t, const int32_t* idx, int n, int32_t* out, cudaStream_t stream);
 void split_tiles(const Table& t, const RouteWork& work, TileDesc* hit_tiles, int32_t* hit_n,

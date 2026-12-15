@@ -169,6 +169,12 @@ PinnedHost::PinnedHost(std::size_t bytes, std::size_t headroom_bytes)
 
 bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes,
                      const char* perf_key, std::string* error_out) {
+    return pin_impl(offset_bytes, bytes, headroom_bytes, perf_key, error_out, true);
+}
+
+bool PinnedHost::pin_impl(std::size_t offset_bytes, std::size_t bytes,
+                          std::size_t headroom_bytes, const char* perf_key,
+                          std::string* error_out, bool check_available_ram) {
     if (error_out) error_out->clear();
     if (!data_ || bytes == 0 || offset_bytes >= bytes_) {
         unpin();
@@ -189,7 +195,7 @@ bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t he
     const os::HostMemInfo mem = os::host_mem_info();
     const std::size_t eff_headroom =
         headroom_bytes > 0 ? headroom_bytes : os::host_pin_headroom_bytes();
-    if (!check_ram_headroom(mem, span, eff_headroom, error_out)) {
+    if (check_available_ram && !check_ram_headroom(mem, span, eff_headroom, error_out)) {
         if (perf_key) perf::state().note(perf_key, "low_host_ram");
         return false;
     }
@@ -222,6 +228,26 @@ bool PinnedHost::pin(std::size_t offset_bytes, std::size_t bytes, std::size_t he
     }
     if (perf_key) perf::state().note(perf_key, "cudaHostRegister_fallback");
     return false;
+}
+
+bool PinnedHost::shrink_in_place(std::size_t bytes, std::size_t headroom_bytes,
+                                  const char* perf_key, std::string* error_out) {
+    if (error_out) error_out->clear();
+    if (bytes == 0 || bytes > bytes_ || data_ == nullptr) {
+        if (error_out) *error_out = "invalid PinnedHost shrink size";
+        return false;
+    }
+    if (bytes == bytes_) return true;
+    unpin();
+    const std::size_t new_mapped = align_page_checked(bytes);
+    if (new_mapped < mapped_bytes_) {
+        os::free_host(data_ + new_mapped, mapped_bytes_ - new_mapped);
+    }
+    bytes_ = bytes;
+    mapped_bytes_ = new_mapped;
+    // The compacted range is already committed and resident in this allocation. Re-register
+    // it without treating those same pages as a second RAM allocation; pin quota is still checked.
+    return pin_impl(0, bytes_, headroom_bytes, perf_key, error_out, false);
 }
 
 void PinnedHost::unpin() noexcept {

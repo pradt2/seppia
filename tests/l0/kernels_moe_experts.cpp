@@ -127,6 +127,38 @@ ExpertMatrix make_expert_matrix(Rng& rng, int rows, int cols, weights::ExpertFor
         }
         m.codes.emplace(codes);
         m.row_scales.emplace(rscales);
+    } else if (fmt == weights::ExpertFormat::q5_1) {
+        const std::size_t row_bytes =
+            weights::storage_bytes(weights::Storage::q5_1, static_cast<std::size_t>(cols)).value();
+        std::vector<uint8_t> raw(static_cast<std::size_t>(k_e_alloc) * rows * row_bytes);
+        for (int e = 0; e < k_e_alloc; ++e) {
+            for (int r = 0; r < rows; ++r) {
+                const std::size_t row_idx = static_cast<std::size_t>(e) * rows + r;
+                auto* rp = raw.data() + row_idx * row_bytes;
+                for (int b = 0; b < cols / 32; ++b) {
+                    kq::BlockQ5_1 blk{};
+                    blk.d = f32_to_f16(static_cast<float>(sd / 24.0 * rng.uniform(0.5, 1.5)));
+                    blk.m = f32_to_f16(static_cast<float>(sd * rng.uniform(-0.25, 0.25)));
+                    for (uint8_t& h : blk.qh) h = static_cast<uint8_t>(rng.next());
+                    for (uint8_t& q : blk.qs) q = static_cast<uint8_t>(rng.next());
+                    std::memcpy(rp + static_cast<std::size_t>(b) * sizeof(blk), &blk, sizeof(blk));
+                    const float d = f16_to_f32(blk.d);
+                    const float mval = f16_to_f32(blk.m);
+                    const uint32_t qh = static_cast<uint32_t>(blk.qh[0]) |
+                                        (static_cast<uint32_t>(blk.qh[1]) << 8) |
+                                        (static_cast<uint32_t>(blk.qh[2]) << 16) |
+                                        (static_cast<uint32_t>(blk.qh[3]) << 24);
+                    float* y = &m.decoded[row_idx * cols + b * 32];
+                    for (int j = 0; j < 16; ++j) {
+                        const uint8_t xh0 = static_cast<uint8_t>(((qh >> j) << 4) & 0x10u);
+                        const uint8_t xh1 = static_cast<uint8_t>((qh >> (j + 12)) & 0x10u);
+                        y[j] = round_bf16_f32(d * static_cast<float>((blk.qs[j] & 0x0Fu) | xh0) + mval);
+                        y[j + 16] = round_bf16_f32(d * static_cast<float>((blk.qs[j] >> 4) | xh1) + mval);
+                    }
+                }
+            }
+        }
+        m.codes.emplace(raw);
     } else if (fmt == weights::ExpertFormat::q4_k) {
         const std::size_t row_bytes =
             weights::storage_bytes(weights::Storage::q4_k, static_cast<std::size_t>(cols)).value();
@@ -1230,6 +1262,7 @@ void run_moe_bench(const GpuContext& ctx) {
             if (fmt == weights::ExpertFormat::nvfp4) return static_cast<std::size_t>(cols) / 2;
             if (fmt == weights::ExpertFormat::mxfp8) return static_cast<std::size_t>(cols);
             if (fmt == weights::ExpertFormat::iq4_xs) return static_cast<std::size_t>(cols / 256) * 136;
+            if (fmt == weights::ExpertFormat::q5_1) return static_cast<std::size_t>(cols / 32) * 24;
             if (fmt == weights::ExpertFormat::q4_k) return static_cast<std::size_t>(cols / 256) * 144;
             return static_cast<std::size_t>(cols) * 2;
         };
@@ -1842,6 +1875,8 @@ int main() {
         const ExpertMatrix w2_bf = make_expert_matrix(rng, k_h, k_i, weights::ExpertFormat::bf16, 0.03);
         const ExpertMatrix w13_q4k = make_expert_matrix(rng, 2 * k_i, k_h, weights::ExpertFormat::q4_k, 0.03);
         const ExpertMatrix w2_q80 = make_expert_matrix(rng, k_h, k_i, weights::ExpertFormat::q8_0, 0.03);
+        const ExpertMatrix w13_q51 = make_expert_matrix(rng, 2 * k_i, k_h, weights::ExpertFormat::q5_1, 0.03);
+        const ExpertMatrix w2_q51 = make_expert_matrix(rng, k_h, k_i, weights::ExpertFormat::q5_1, 0.03);
 
         ok &= test_dequant(ctx, w13_nv);
         ok &= test_dequant(ctx, w2_nv);
@@ -1849,6 +1884,9 @@ int main() {
         ok &= test_dequant(ctx, w2_mx);
 
         for (int m : {1, 3, 4, 8}) {
+            ok &= test_decode_up_down(ctx, rng, w13_q51, w2_q51,
+                                      weights::GateUpLayout::interleaved, m,
+                                      gpu::MoeDownPath::split_k);
             ok &= test_decode_up_down(ctx, rng, w13_nv, w2_nv, weights::GateUpLayout::interleaved, m,
                                       gpu::MoeDownPath::split_k);
             ok &= test_decode_up_down(ctx, rng, w13_mx, w2_mx, weights::GateUpLayout::interleaved, m,

@@ -18,6 +18,10 @@
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
+#include <string>
+#include <vector>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <utility>
@@ -89,6 +93,68 @@ void report_cache(const Weights& w) noexcept {
                   100.0 * static_cast<double>(sum.hits) / static_cast<double>(loads), sum.hits,
                   sum.misses, layers);
     log::info(msg);
+
+    const std::string save_path = env::str("SEPPIA_MOE_PROFILE_SAVE");
+    if (save_path.empty()) return;
+    const int experts = [&]() {
+        for (const LayerWeights& lw : w.layers) {
+            if (lw.moe.cache.experts > 0) return lw.moe.cache.experts;
+        }
+        return 0;
+    }();
+    if (experts <= 0) return;
+    struct RankedExpert {
+        unsigned long long count;
+        std::uint16_t layer;
+        std::uint16_t expert;
+    };
+    std::vector<RankedExpert> ranked;
+    ranked.reserve(w.layers.size() * static_cast<std::size_t>(experts));
+    for (std::size_t il = 0; il < w.layers.size(); ++il) {
+        const LayerWeights& lw = w.layers[il];
+        if (!lw.moe.cache.is_backed()) continue;
+        kernels::moe::cache::Stats s{};
+        if (cudaMemcpy(&s, lw.moe.cache.stats, sizeof(s), cudaMemcpyDeviceToHost) != cudaSuccess) {
+            return;
+        }
+        for (int e = 0; e < experts; ++e) {
+            ranked.push_back(RankedExpert{s.expert[e], static_cast<std::uint16_t>(il),
+                                          static_cast<std::uint16_t>(e)});
+        }
+    }
+    std::stable_sort(ranked.begin(), ranked.end(), [](const RankedExpert& a, const RankedExpert& b) {
+        return a.count > b.count;
+    });
+    const std::size_t n_layers = w.layers.size();
+    std::vector<std::uint32_t> rank_map(n_layers * static_cast<std::size_t>(experts));
+    for (std::size_t rank = 0; rank < ranked.size(); ++rank) {
+        const RankedExpert& e = ranked[rank];
+        rank_map[static_cast<std::size_t>(e.layer) * static_cast<std::size_t>(experts) +
+                 static_cast<std::size_t>(e.expert)] = static_cast<std::uint32_t>(rank);
+    }
+    std::ofstream out(save_path, std::ios::binary | std::ios::trunc);
+    if (!out) {
+        log::warn("qwen4: cannot open SEPPIA_MOE_PROFILE_SAVE output");
+        return;
+    }
+    const char magic[4] = {'S', 'T', 'R', 'P'};
+    const std::uint32_t header[5] = {1u, static_cast<std::uint32_t>(w.layers.size()),
+                                     static_cast<std::uint32_t>(experts),
+                                     static_cast<std::uint32_t>(ranked.size()),
+                                     static_cast<std::uint32_t>(ranked.size())};
+    out.write(magic, sizeof(magic));
+    out.write(reinterpret_cast<const char*>(header), sizeof(header));
+    for (const RankedExpert& e : ranked) {
+        const std::uint16_t pair[2] = {e.layer, e.expert};
+        out.write(reinterpret_cast<const char*>(pair), sizeof(pair));
+    }
+    out.write(reinterpret_cast<const char*>(rank_map.data()),
+              static_cast<std::streamsize>(rank_map.size() * sizeof(std::uint32_t)));
+    if (!out) {
+        log::warn("qwen4: failed writing SEPPIA_MOE_PROFILE_SAVE output");
+        return;
+    }
+    log::info("qwen4: saved route-ranked expert profile");
 }
 
 }  // namespace
@@ -109,12 +175,12 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
     if (target_slots < moe_cache_live_slots) {
         for (LayerWeights& lw : layers) {
             if (lw.moe.cache.is_backed()) {
-                kernels::moe::cache::resize(lw.moe.cache, target_slots, stream);
+                kernels::moe::cache::resize(lw.moe.cache, lw.moe.cache.static_slots + target_slots, stream);
             }
         }
         cuda::sync_setup(stream);
         for (MoeCachePlane& mp : moe_cache_planes) {
-            mp.heap.shrink(static_cast<std::size_t>(target_slots) * mp.stride_bytes);
+            mp.heap.shrink(static_cast<std::size_t>(mp.static_slots + target_slots) * mp.stride_bytes);
         }
         moe_cache_live_slots = target_slots;
     } else {
@@ -122,19 +188,19 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
         try {
             for (; grown < moe_cache_planes.size(); ++grown) {
                 MoeCachePlane& mp = moe_cache_planes[grown];
-                mp.heap.grow(static_cast<std::size_t>(target_slots) * mp.stride_bytes,
+                mp.heap.grow(static_cast<std::size_t>(mp.static_slots + target_slots) * mp.stride_bytes,
                              mp.chunk_bytes);
             }
         } catch (...) {
             for (std::size_t i = 0; i < grown; ++i) {
                 MoeCachePlane& mp = moe_cache_planes[i];
-                mp.heap.shrink(static_cast<std::size_t>(moe_cache_live_slots) * mp.stride_bytes);
+                mp.heap.shrink(static_cast<std::size_t>(mp.static_slots + moe_cache_live_slots) * mp.stride_bytes);
             }
             return false;
         }
         for (LayerWeights& lw : layers) {
             if (lw.moe.cache.is_backed()) {
-                kernels::moe::cache::resize(lw.moe.cache, target_slots, stream);
+                kernels::moe::cache::resize(lw.moe.cache, lw.moe.cache.static_slots + target_slots, stream);
             }
         }
         moe_cache_live_slots = target_slots;

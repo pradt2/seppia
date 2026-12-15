@@ -77,8 +77,11 @@ __device__ __forceinline__ void copy_plane_jobs(const Plane& pl, std::size_t job
             const std::size_t v0 = (it - job * chunks) * k_chunk_vec + tid;
             const std::size_t dst_slot =
                 job_slot != nullptr ? static_cast<std::size_t>(job_slot[job]) : job;
+            int source_expert = job_expert[job];
+            if (pl.source_index != nullptr) source_expert = pl.source_index[source_expert];
+            if (source_expert < 0) continue;
             const auto* src = reinterpret_cast<const uint4*>(
-                pl.src + static_cast<std::size_t>(job_expert[job]) * pl.stride_bytes);
+                pl.src + static_cast<std::size_t>(source_expert) * pl.stride_bytes);
             auto* dst = reinterpret_cast<uint4*>(pl.dst + dst_slot * pl.stride_bytes);
             uint4 r[k_fill_unroll];
 #pragma unroll
@@ -96,8 +99,11 @@ __device__ __forceinline__ void copy_plane_jobs(const Plane& pl, std::size_t job
         for (std::size_t job = blockIdx.x; job < jobs; job += gridDim.x) {
             const std::size_t dst_slot =
                 job_slot != nullptr ? static_cast<std::size_t>(job_slot[job]) : job;
+            int source_expert = job_expert[job];
+            if (pl.source_index != nullptr) source_expert = pl.source_index[source_expert];
+            if (source_expert < 0) continue;
             const std::byte* src =
-                pl.src + static_cast<std::size_t>(job_expert[job]) * pl.stride_bytes;
+                pl.src + static_cast<std::size_t>(source_expert) * pl.stride_bytes;
             std::byte* dst = pl.dst + dst_slot * pl.stride_bytes;
             for (std::size_t b = tid; b < pl.stride_bytes; b += k_fill_threads) dst[b] = src[b];
         }
@@ -117,6 +123,103 @@ __global__ void seed_kernel(Table t) {
         t.ctl[tid] = tid == 3 ? static_cast<uint32_t>(t.slots) : 0u;
     }
     if (tid == 0) *t.stats = Stats{};
+}
+
+__global__ void seed_profile_kernel(Table t, const int32_t* ids, int resident_slots,
+                                    int static_slots) {
+    const int tid = static_cast<int>(threadIdx.x);
+    if (tid < t.experts) t.expert_slot[tid] = -1;
+    __syncthreads();
+    if (tid < t.slots) {
+        t.slot_stamp[tid] = 0;
+        if (tid < resident_slots) {
+            const int expert = ids[tid];
+            t.slot_expert[tid] = expert;
+            t.expert_slot[expert] = tid;
+        } else {
+            t.slot_expert[tid] = -1;
+        }
+    }
+    if (tid < k_ctl_words) t.ctl[tid] = tid == 3 ? static_cast<uint32_t>(t.slots) : 0u;
+    if (tid == 0) *t.stats = Stats{};
+}
+
+__device__ __forceinline__ void copy_migration_jobs(const Plane& pl, std::size_t jobs,
+                                                       const int32_t* __restrict__ old_expert,
+                                                       const int32_t* __restrict__ source_slot,
+                                                       const int32_t* __restrict__ job_slot) {
+    const std::size_t tid = threadIdx.x;
+    if ((pl.stride_bytes & 15u) == 0) {
+        const std::size_t vec = pl.stride_bytes >> 4;
+        const std::size_t chunks = (vec + k_chunk_vec - 1) / k_chunk_vec;
+        const std::size_t items = chunks * jobs;
+        for (std::size_t it = blockIdx.x; it < items; it += gridDim.x) {
+            const std::size_t job = it / chunks;
+            const std::size_t v0 = (it - job * chunks) * k_chunk_vec + tid;
+            const std::size_t src_slot = static_cast<std::size_t>(source_slot[job]);
+            const std::size_t dst_slot = static_cast<std::size_t>(job_slot[job]);
+            const auto* host_in = reinterpret_cast<const uint4*>(
+                pl.src + src_slot * pl.stride_bytes);
+            const auto* gpu_in = reinterpret_cast<const uint4*>(
+                pl.dst + dst_slot * pl.stride_bytes);
+            auto* gpu_out = reinterpret_cast<uint4*>(pl.dst + dst_slot * pl.stride_bytes);
+            auto* host_out = reinterpret_cast<uint4*>(const_cast<std::byte*>(pl.src) +
+                src_slot * pl.stride_bytes);
+            uint4 in[k_fill_unroll];
+            uint4 out[k_fill_unroll];
+#pragma unroll
+            for (int u = 0; u < k_fill_unroll; ++u) {
+                const std::size_t v = v0 + static_cast<std::size_t>(u) * k_fill_threads;
+                if (v < vec) {
+                    in[u] = __ldcs(host_in + v);
+                    out[u] = gpu_in[v];
+                }
+            }
+#pragma unroll
+            for (int u = 0; u < k_fill_unroll; ++u) {
+                const std::size_t v = v0 + static_cast<std::size_t>(u) * k_fill_threads;
+                if (v < vec) {
+                    gpu_out[v] = in[u];
+                    host_out[v] = out[u];
+                }
+            }
+        }
+    } else {
+        for (std::size_t job = blockIdx.x; job < jobs; job += gridDim.x) {
+            const std::size_t src_slot = static_cast<std::size_t>(source_slot[job]);
+            const std::size_t dst_slot = static_cast<std::size_t>(job_slot[job]);
+            const std::byte* host_in = pl.src + src_slot * pl.stride_bytes;
+            const std::byte* gpu_in = pl.dst + dst_slot * pl.stride_bytes;
+            std::byte* gpu_out = pl.dst + dst_slot * pl.stride_bytes;
+            std::byte* host_out = const_cast<std::byte*>(pl.src) + src_slot * pl.stride_bytes;
+            for (std::size_t b = tid; b < pl.stride_bytes; b += blockDim.x) {
+                const std::byte in = host_in[b];
+                const std::byte out = gpu_in[b];
+                gpu_out[b] = in;
+                host_out[b] = out;
+            }
+        }
+    }
+}
+
+__global__ void migrate_finish_kernel(Table t) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (i < static_cast<int>(t.ctl[2])) {
+        const int incoming = t.job_expert[i];
+        const int outgoing = t.job_old_expert[i];
+        const int source = t.job_source_slot[i];
+        t.source_index[incoming] = -1;
+        if (outgoing >= 0) t.source_index[outgoing] = source;
+    }
+}
+
+__global__ void seed_profile_copy_kernel(Plane pl, const int32_t* ids, int slots) {
+    const int slot = static_cast<int>(blockIdx.x);
+    if (slot >= slots) return;
+    const int expert = ids[slot];
+    const std::byte* src = pl.src + static_cast<std::size_t>(expert) * pl.stride_bytes;
+    std::byte* dst = pl.dst + static_cast<std::size_t>(slot) * pl.stride_bytes;
+    for (std::size_t b = threadIdx.x; b < pl.stride_bytes; b += blockDim.x) dst[b] = src[b];
 }
 
 __global__ void resize_kernel(Table t, int new_live) {
@@ -145,6 +248,11 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     const int tid = static_cast<int>(threadIdx.x);
     const int stride = static_cast<int>(blockDim.x);
     const uint32_t clock = t.ctl[0] + 1u;
+    if (t.collect_expert_stats) {
+        for (int i = tid; i < n; i += stride) {
+            atomicAdd(&t.stats->expert[idx[i]], 1ULL);
+        }
+    }
 
     static_assert(1 + k_max_experts / 32 <= 33);
     if (n <= 64 && n <= stride) {
@@ -205,7 +313,8 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     if (tid < live) {
         const uint64_t stamp =
             t.slot_expert[tid] < 0 ? 0ULL : (static_cast<uint64_t>(t.slot_stamp[tid]) + 1ULL);
-        sh.key[tid] = (stamp << 32) | static_cast<uint32_t>(tid);
+        sh.key[tid] = tid < t.static_slots ? k_pinned_key
+                                           : ((stamp << 32) | static_cast<uint32_t>(tid));
     }
     __syncthreads();
 
@@ -228,9 +337,12 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     }
     int hits = 0;
     (void)block_rank(hit, sh.warp_base, hits);
+    int static_hits = 0;
+    (void)block_rank(hit && slot < t.static_slots, sh.warp_base, static_hits);
     int misses = 0;
     const int rank = block_rank(miss, sh.warp_base, misses);
-    const int accepted = min(misses, live - hits);
+    const int dynamic_hits = hits - static_hits;
+    const int accepted = min(misses, max(0, live - t.static_slots - dynamic_hits));
     if (accepted > 0 && tid < live && sh.key[tid] != k_pinned_key) {
         const uint64_t k = sh.key[tid];
         int r = 0;
@@ -243,6 +355,10 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     const int victim = take ? sh.victim[rank] : -1;
     if (take) {
         const int old = t.slot_expert[victim];
+        if (t.migrate_source) {
+            t.job_old_expert[rank] = old;
+            t.job_source_slot[rank] = t.source_index[e];
+        }
         if (old >= 0) {
             t.expert_slot[old] = -1;
             sh.slot_of[old] = -1;
@@ -294,6 +410,9 @@ split_tiles_kernel(Table t, const TileDesc* __restrict__ in_tiles,
         bool is_miss = false;
         if (i < tiles) {
             td = in_tiles[i];
+            if (t.collect_expert_stats) {
+                atomicAdd(&t.stats->expert[td.expert], static_cast<unsigned long long>(td.pairs));
+            }
             sh.seen[td.expert] = 1;
             slot = sh.slot_of[td.expert];
             is_hit = slot >= 0;
@@ -385,8 +504,15 @@ stage_select_kernel(int experts, const TileDesc* __restrict__ miss_tiles,
 __global__ void __launch_bounds__(k_fill_threads) fill_kernel(Table t) {
     const std::size_t jobs = t.ctl[2];
     if (jobs == 0) return;
-    for (int p = 0; p < t.plane_count; ++p) {
-        copy_plane_jobs(t.planes[p], jobs, t.job_expert, t.job_slot);
+    if (t.migrate_source) {
+        for (int p = 0; p < t.plane_count; ++p) {
+            copy_migration_jobs(t.planes[p], jobs, t.job_old_expert,
+                                t.job_source_slot, t.job_slot);
+        }
+    } else {
+        for (int p = 0; p < t.plane_count; ++p) {
+            copy_plane_jobs(t.planes[p], jobs, t.job_expert, t.job_slot);
+        }
     }
 }
 
@@ -422,7 +548,7 @@ std::size_t bytes(int experts, int slots) noexcept {
     const auto e = static_cast<std::size_t>(experts);
     const auto s = static_cast<std::size_t>(slots);
     return math::align_up(e * sizeof(int32_t), k_align_bytes) +
-           math::align_up(s * sizeof(int32_t), k_align_bytes) * 4 +
+           math::align_up(s * sizeof(int32_t), k_align_bytes) * 6 +
            math::align_up(k_ctl_words * sizeof(uint32_t), k_align_bytes) +
            math::align_up(sizeof(Stats), k_align_bytes);
 }
@@ -444,6 +570,8 @@ Table bind(void* base, int experts, int slots) {
     t.slot_stamp = static_cast<uint32_t*>(take(s * sizeof(uint32_t)));
     t.job_slot = static_cast<int32_t*>(take(s * sizeof(int32_t)));
     t.job_expert = static_cast<int32_t*>(take(s * sizeof(int32_t)));
+    t.job_old_expert = static_cast<int32_t*>(take(s * sizeof(int32_t)));
+    t.job_source_slot = static_cast<int32_t*>(take(s * sizeof(int32_t)));
     t.ctl = static_cast<uint32_t*>(take(k_ctl_words * sizeof(uint32_t)));
     t.stats = static_cast<Stats*>(take(sizeof(Stats)));
     t.experts = experts;
@@ -469,6 +597,51 @@ void seed(const Table& t, cudaStream_t stream) {
                                    static_cast<std::size_t>(t.slots) * pl.stride_bytes,
                                    cudaMemcpyDefault, stream));
     }
+}
+
+void seed_profile(const Table& t, const int32_t* ids, int static_slots, cudaStream_t stream) {
+    validate(t);
+    SEPPIA_CHECK(ids != nullptr && static_slots > 0 && static_slots <= t.slots,
+                 "moe::cache::seed_profile: invalid expert id list");
+    Table seeded = t;
+    seeded.static_slots = static_slots;
+    seed_profile_kernel<<<1, block_threads(t.experts), 0, stream>>>(seeded, ids, static_slots,
+                                                                    static_slots);
+    CUDA_CHECK(cudaGetLastError());
+    for (int p = 0; p < t.plane_count; ++p) {
+        const Plane& pl = t.planes[static_cast<std::size_t>(p)];
+        SEPPIA_CHECK(pl.src != nullptr && pl.dst != nullptr && pl.stride_bytes > 0,
+                     "moe::cache::seed_profile: invalid plane");
+        SEPPIA_CHECK((reinterpret_cast<std::uintptr_t>(pl.src) & 15u) == 0 &&
+                         (reinterpret_cast<std::uintptr_t>(pl.dst) & 15u) == 0,
+                     "moe::cache::seed_profile: plane must be 16-byte aligned");
+        seed_profile_copy_kernel<<<static_cast<unsigned>(static_slots), 256, 0, stream>>>(
+            pl, ids, static_slots);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    const_cast<Table&>(t).static_slots = static_slots;
+}
+
+void seed_dynamic(const Table& t, const int32_t* ids, int resident_slots,
+                  int32_t* source_index, cudaStream_t stream) {
+    validate(t);
+    SEPPIA_CHECK(ids != nullptr && resident_slots > 0 && resident_slots <= t.slots &&
+                     source_index != nullptr,
+                 "moe::cache::seed_dynamic: invalid input");
+    Table seeded = t;
+    seeded.source_index = source_index;
+    seeded.migrate_source = true;
+    seed_profile_kernel<<<1, block_threads(t.experts), 0, stream>>>(seeded, ids, resident_slots, 0);
+    CUDA_CHECK(cudaGetLastError());
+    for (int p = 0; p < t.plane_count; ++p) {
+        const Plane& pl = t.planes[static_cast<std::size_t>(p)];
+        seed_profile_copy_kernel<<<static_cast<unsigned>(resident_slots), 256, 0, stream>>>(
+            pl, ids, resident_slots);
+        CUDA_CHECK(cudaGetLastError());
+    }
+    auto& mut = const_cast<Table&>(t);
+    mut.source_index = source_index;
+    mut.migrate_source = true;
 }
 
 void resize(Table& t, int live_slots, cudaStream_t stream) {
@@ -527,6 +700,11 @@ void fill(const Table& t, int sms, cudaStream_t stream) {
         (sms > 0 && sms < k_fill_max_blocks) ? sms : k_fill_max_blocks);
     fill_kernel<<<grid, k_fill_threads, 0, stream>>>(t);
     CUDA_CHECK(cudaGetLastError());
+    if (t.migrate_source) {
+        migrate_finish_kernel<<<static_cast<unsigned>((t.slots + k_fill_threads - 1) / k_fill_threads),
+                                k_fill_threads, 0, stream>>>(t);
+        CUDA_CHECK(cudaGetLastError());
+    }
 }
 
 }  // namespace seppia::kernels::moe::cache

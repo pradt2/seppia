@@ -15,6 +15,7 @@ namespace seppia::kernels {
 
 inline constexpr int k_qk_q4_0 = 32;
 inline constexpr int k_qk_q5_0 = 32;
+inline constexpr int k_qk_q5_1 = 32;
 inline constexpr int k_qk_q8_0 = 32;
 inline constexpr int k_qk_q4_k = 256;
 inline constexpr int k_qk_q5_k = 256;
@@ -35,6 +36,14 @@ struct BlockQ5_0 {
     uint8_t qs[16];
 };
 static_assert(sizeof(BlockQ5_0) == 22);
+
+struct BlockQ5_1 {
+    uint16_t d;
+    uint16_t m;
+    uint8_t qh[4];
+    uint8_t qs[16];
+};
+static_assert(sizeof(BlockQ5_1) == 24);
 
 struct BlockQ8_0 {
     uint16_t d;
@@ -198,6 +207,18 @@ SEPPIA_HD void dequant_block(const BlockQ5_0& blk, float* out) {
         const uint8_t xh1 = static_cast<uint8_t>((qh >> (j + 12)) & 0x10u);
         out[j] = static_cast<float>(static_cast<int>((blk.qs[j] & 0x0Fu) | xh0) - 16) * d;
         out[j + 16] = static_cast<float>(static_cast<int>((blk.qs[j] >> 4) | xh1) - 16) * d;
+    }
+}
+
+SEPPIA_HD void dequant_block(const BlockQ5_1& blk, float* out) {
+    const float d = quant_f16_to_f32(blk.d);
+    const float m = quant_f16_to_f32(blk.m);
+    const uint32_t qh = load_u32_unaligned(blk.qh);
+    for (int j = 0; j < 16; ++j) {
+        const uint8_t xh0 = static_cast<uint8_t>(((qh >> j) << 4) & 0x10u);
+        const uint8_t xh1 = static_cast<uint8_t>((qh >> (j + 12)) & 0x10u);
+        out[j] = d * static_cast<float>((blk.qs[j] & 0x0Fu) | xh0) + m;
+        out[j + 16] = d * static_cast<float>((blk.qs[j] >> 4) | xh1) + m;
     }
 }
 

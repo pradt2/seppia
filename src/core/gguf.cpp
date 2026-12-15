@@ -171,6 +171,7 @@ std::optional<weights::Storage> storage_from_ggml_type(uint32_t ggml_type) noexc
         case 1:  return weights::Storage::f16;
         case 2:  return weights::Storage::q4_0;
         case 6:  return weights::Storage::q5_0;
+        case 7:  return weights::Storage::q5_1;
         case 8:  return weights::Storage::q8_0;
         case 12: return weights::Storage::q4_k;
         case 13: return weights::Storage::q5_k;
@@ -269,10 +270,12 @@ File::File(const std::filesystem::path& path) : mapped_(path) {
         tensors_.push_back(std::move(info));
     }
 
-    data_offset_ = math::align_up(static_cast<uint64_t>(cur.pos), static_cast<uint64_t>(alignment_));
-    if (data_offset_ > mapped_.size()) {
+    const uint64_t aligned_data_offset =
+        math::align_up(static_cast<uint64_t>(cur.pos), static_cast<uint64_t>(alignment_));
+    if (aligned_data_offset > mapped_.size() && tensor_count != 0) {
         fail(path, "aligned tensor data offset exceeds file size");
     }
+    data_offset_ = std::min(aligned_data_offset, static_cast<uint64_t>(mapped_.size()));
 
     const uint64_t data_size = mapped_.size() - data_offset_;
     index_.reserve(tensors_.size());

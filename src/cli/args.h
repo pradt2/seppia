@@ -131,6 +131,7 @@ struct EngineFlags {
     std::string kv_grow;
     std::string vision;
     std::string ple_path;
+    std::string moe_profile_path;
     std::vector<std::string> lora;
     std::string layer_policy;
     std::string quant_override_dir;

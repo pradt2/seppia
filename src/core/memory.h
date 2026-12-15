@@ -57,6 +57,9 @@ class PinnedHost {
 
     bool pin(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes = 0,
              const char* perf_key = "host_pin_pageable", std::string* error_out = nullptr);
+    bool shrink_in_place(std::size_t bytes, std::size_t headroom_bytes = 0,
+                         const char* perf_key = "host_pin_pageable",
+                         std::string* error_out = nullptr);
     void unpin() noexcept;
 
     std::byte* data() const noexcept { return data_; }
@@ -71,6 +74,8 @@ class PinnedHost {
     struct UnpinnedTag {};
 
     PinnedHost(std::size_t bytes, UnpinnedTag);
+    bool pin_impl(std::size_t offset_bytes, std::size_t bytes, std::size_t headroom_bytes,
+                  const char* perf_key, std::string* error_out, bool check_available_ram);
 
     std::byte* data_ = nullptr;
     std::byte* pinned_base_ = nullptr;

@@ -2,6 +2,7 @@
 #include "core/convert.h"
 #include "core/gguf.h"
 #include "core/math.h"
+#include "kernels/common/quant_blocks.cuh"
 #include "gguf_writer.h"
 #include "test_support.h"
 
@@ -167,6 +168,21 @@ void test_all_13_kv_types_and_nvfp4_and_alignment() {
     SEPPIA_TEST_EQ(ckpt.read_f32("t.f32")[2], 3.0f);
 }
 
+void test_q5_1_block_layout_and_decode() {
+    using namespace seppia;
+    SEPPIA_TEST_EQ(weights::storage_bytes(weights::Storage::q5_1, 32).value(), std::size_t{24});
+    kernels::BlockQ5_1 blk{};
+    blk.d = 0x3c00; // fp16 1.0
+    blk.m = 0x3800; // fp16 0.5
+    for (int i = 0; i < 16; ++i) blk.qs[i] = 0x21;
+    float out[32]{};
+    kernels::dequant_block(blk, out);
+    for (int i = 0; i < 16; ++i) {
+        SEPPIA_TEST_NEAR(out[i], 1.5f, 1e-6);
+        SEPPIA_TEST_NEAR(out[i + 16], 2.5f, 1e-6);
+    }
+}
+
 void test_default_alignment_and_rejections() {
     test::TempDir tmp("seppia_gguf_err");
 
@@ -230,6 +246,21 @@ void test_default_alignment_and_rejections() {
         gguf::File gf(p);
         SEPPIA_TEST_EQ(gf.alignment(), std::size_t{32});
         SEPPIA_TEST_EQ(gf.data_offset(), uint64_t{32});
+    }
+
+    {
+        test::GgufWriter w;
+        w.raw("GGUF", 4);
+        w.pod<uint32_t>(3);
+        w.pod<uint64_t>(0);
+        w.pod<uint64_t>(1);
+        w.kv_header("general.alignment", gguf::ValueType::uint32);
+        w.pod<uint32_t>(32);
+        const std::size_t metadata_end = w.buf.size();
+        const auto p = tmp.child("empty_unpadded_metadata.gguf");
+        w.write_to(p);
+        gguf::File gf(p);
+        SEPPIA_TEST_EQ(gf.data_offset(), static_cast<uint64_t>(metadata_end));
     }
 }
 
@@ -301,6 +332,7 @@ int main() {
     return seppia::test::run("core_gguf", [] {
         test_all_13_kv_types_and_nvfp4_and_alignment();
         test_default_alignment_and_rejections();
+        test_q5_1_block_layout_and_decode();
         test_split_and_external_gguf();
     });
 }

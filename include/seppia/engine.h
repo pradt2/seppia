@@ -165,6 +165,7 @@ struct Options {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
     std::optional<std::filesystem::path> ple_path;
+    std::optional<std::filesystem::path> moe_profile_path;
     std::vector<std::pair<std::filesystem::path, float>> loras;
     int device_index = 0;
     bool use_cuda_graphs = true;

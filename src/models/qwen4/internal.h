@@ -53,6 +53,8 @@ struct MoeCachePlane {
     cuda::Heap heap;
     std::size_t stride_bytes = 0;
     std::size_t chunk_bytes = 0;
+    std::size_t layer = 0;
+    int static_slots = 0;
 };
 
 struct HcWeights {
@@ -136,6 +138,7 @@ struct Weights {
     cuda::PinnedHost embed_pinned;
     std::vector<cuda::PinnedHost> moe_pinned;
     std::vector<MoeCachePlane> moe_cache_planes;
+    std::vector<cuda::DeviceBuffer> moe_source_maps;
     int moe_cache_max_slots = 0;
     int moe_cache_live_slots = 0;
     int moe_cache_floor_slots = 0;

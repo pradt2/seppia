@@ -53,7 +53,7 @@ void validate_weight(const weights::Dense& w, int expected_k, bool allow_row_map
         case weights::DenseFormat::q5_k:
         case weights::DenseFormat::q6_k:
         case weights::DenseFormat::iq4_xs:
-            SEPPIA_CHECK((w.cols % 256) == 0, "dense 256-block quant: cols % 256 != 0");
+            SEPPIA_CHECK((w.cols % 256) == 0, "dense 256-block quant cols % 256 != 0: rows=" + std::to_string(w.rows) + " cols=" + std::to_string(w.cols));
             break;
         case weights::DenseFormat::exl3:
             SEPPIA_CHECK(w.scales != nullptr && w.zeros != nullptr && w.group_elems == 128 &&

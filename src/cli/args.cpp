@@ -517,6 +517,7 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--draft-shortlist", "PATH", "custom uint32 draft shortlist binary for DSpark",
                        &f.draft_shortlist);
     ap.advanced_option("--ple-path", "PATH", "external PLE n-gram table checkpoint", &f.ple_path);
+    ap.advanced_option("--moe-profile", "PATH", "route-ranked expert residency profile for this model", &f.moe_profile_path);
     ap.advanced_option("--lora", "PATH[:SCALE]",
                        "GGUF or Safetensors/PEFT LoRA adapter folded into dense weights at load "
                        "(repeatable, default scale 1.0)",
@@ -629,6 +630,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         }
     }
     if (ap.given("--ple-path")) opt.ple_path = f.ple_path;
+    if (ap.given("--moe-profile")) opt.moe_profile_path = f.moe_profile_path;
     for (const std::string& raw : f.lora) {
         std::string path = raw;
         float scale = 1.0f;

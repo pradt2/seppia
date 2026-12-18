@@ -158,8 +158,10 @@ class LiveEngine final : public Engine {
                     ? weights::DenseFormat::int8
                     : weights::DenseFormat::bf16;
         }
+        const bool use_mtp_sidecar = drafter_kind == draft::Kind::mtp &&
+                                     draft_settings.weights_path.has_value();
         const bool use_native_mtp =
-            has_native_mtp &&
+            (has_native_mtp || use_mtp_sidecar) &&
             (drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::dspark ||
              (drafter_kind == draft::Kind::hybrid && !has_dflash2_path));
         const std::size_t fit_margin_bytes =

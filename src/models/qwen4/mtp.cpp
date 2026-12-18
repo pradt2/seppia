@@ -161,7 +161,9 @@ MtpDrafter::MtpDrafter(Qwen4Runtime& rt, const draft::Settings& settings, int ma
       max_steps_(resolve_mtp_steps(settings, tau_)),
       vocab_override_(resolve_mtp_vocab_override(rt.model_.vocab_size)),
       graphs_enabled_(rt.graphs_enabled_) {
-    weights_ = load_mtp_weights(rt_.cfg_, rt_.model_, rt_.stream_.get());
+    RuntimeConfig mtp_cfg = rt_.cfg_;
+    if (settings.weights_path.has_value()) mtp_cfg.model_path = *settings.weights_path;
+    weights_ = load_mtp_weights(mtp_cfg, rt_.model_, rt_.stream_.get());
     uint64_t fp = math::fnv1a64("seppia.qwen4.mtp.v1");
     fp = math::hash_combine(fp, weights_->hash);
     fp = math::hash_combine(fp, static_cast<uint64_t>(max_steps_));

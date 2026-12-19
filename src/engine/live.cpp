@@ -159,7 +159,13 @@ class LiveEngine final : public Engine {
                     : weights::DenseFormat::bf16;
         }
         const bool use_mtp_sidecar = drafter_kind == draft::Kind::mtp &&
-                                     draft_settings.weights_path.has_value();
+                                     draft_settings.weights_path.has_value() &&
+                                     !has_dflash2_path;
+        if (drafter_kind == draft::Kind::mtp && has_dflash2_path) {
+            // Older model catalogs used drafter-path for DFlash even when native MTP was selected.
+            // Preserve embedded MTP for those entries; only a non-DFlash path is an MTP sidecar.
+            draft_settings.weights_path.reset();
+        }
         const bool use_native_mtp =
             (has_native_mtp || use_mtp_sidecar) &&
             (drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::dspark ||
